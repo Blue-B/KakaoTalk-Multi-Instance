@@ -1,3 +1,6 @@
+[CmdletBinding()]
+param([switch]$ScanOnly)
+
 chcp 65001 | Out-Null
 $host.UI.RawUI.WindowTitle = "KakaoTalk Multi-Instance"
 
@@ -26,6 +29,7 @@ if (-not $processes) {
     exit 1
 }
 
+$identified = 0
 $closed = 0
 $failed = 0
 $base = "\\Sessions\\$sessionId\\BaseNamedObjects\\"
@@ -46,22 +50,30 @@ foreach ($process in $processes) {
                 $matches[1].Replace('\', '/')
             }
         } | Sort-Object -Unique -CaseSensitive)
-        if ($pipes.Count -ne 1) {
-            Write-Host "[!] No unique Qt instance pipe for PID $currentPid. Skipping."
-            $failed++
-            continue
-        }
-        $pipe = $pipes[0]
+        $pairs = 0
         $sha1 = [Security.Cryptography.SHA1]::Create()
         try {
-            $hash = $sha1.ComputeHash([Text.Encoding]::UTF8.GetBytes($pipe))
-            $key = ($pipe -replace '[^a-z]', '') + [BitConverter]::ToString($hash).Replace('-', '').ToLowerInvariant()
+            $locks = @(foreach ($pipe in $pipes) {
+                $hash = $sha1.ComputeHash([Text.Encoding]::UTF8.GetBytes($pipe))
+                $key = ($pipe -replace '[^a-z]', '') + [BitConverter]::ToString($hash).Replace('-', '').ToLowerInvariant()
+                $sections = @($output -cmatch "^\s*[0-9A-Fa-f]+:\s+Section\s+${base}qipc_sharedmemory_$key\s*$")
+                if ($sections.Count -gt 0 -and ($output -cmatch "^\s*[0-9A-Fa-f]+:\s+Semaphore\s+${base}qipc_systemsem_$key\s*$")) {
+                    $pairs++
+                    $sections
+                }
+            })
         } finally {
             $sha1.Dispose()
         }
-        $locks = @($output -cmatch "^\s*[0-9A-Fa-f]+:\s+Section\s+${base}qipc_sharedmemory_$key\s*$")
-        if ($locks.Count -gt 0 -and -not ($output -cmatch "^\s*[0-9A-Fa-f]+:\s+Semaphore\s+${base}qipc_systemsem_$key\s*$")) {
-            Write-Host "[!] No matching Qt semaphore for PID $currentPid. Skipping."
+        Write-Host "[*] PID ${currentPid}: $($pipes.Count) compatible pipe names; $pairs matching Qt lock pairs."
+        if ($ScanOnly) {
+            $pipeHandles = @($output -match '^\s*[0-9A-F]+:\s+File\s+\\Device\\NamedPipe\\').Count
+            $qtSections = @($output -cmatch "^\s*[0-9A-Fa-f]+:\s+Section\s+${base}qipc_sharedmemory_").Count
+            $qtSemaphores = @($output -cmatch "^\s*[0-9A-Fa-f]+:\s+Semaphore\s+${base}qipc_systemsem_").Count
+            Write-Host "[*] PID ${currentPid}: $pipeHandles named-pipe handles; $qtSections Qt sections; $qtSemaphores Qt semaphores."
+        }
+        if ($pairs -eq 0) {
+            Write-Host "[!] No verified Qt lock for PID $currentPid. Skipping."
             $failed++
             continue
         }
@@ -77,6 +89,9 @@ foreach ($process in $processes) {
     }
     $handle = $matches[1]
     Write-Host "[+] Lock handle: $handle (PID: $currentPid)"
+    $identified++
+    if ($ScanOnly) { continue }
+
     $result = & $handleExe -c $handle -p $currentPid -y 2>&1 | Out-String
     if ($LASTEXITCODE -eq 0 -and $result -match '\bclosed\b') {
         Write-Host "    [OK] Closed!"
@@ -89,7 +104,10 @@ foreach ($process in $processes) {
 
 Write-Host ""
 Write-Host "============================================================"
-if ($failed -gt 0) {
+if ($ScanOnly) {
+    Write-Host "  Identified $identified lock handle(s); none closed (scan only)."
+    if ($failed -gt 0) { Write-Host "  [!] $failed scan or identification failure(s)." }
+} elseif ($failed -gt 0) {
     Write-Host "  [!] Closed $closed lock handle(s); $failed scan or close failure(s)."
 } elseif ($closed -gt 0) {
     Write-Host "  [OK] Closed $closed lock handle(s)!"
@@ -99,4 +117,4 @@ if ($failed -gt 0) {
 }
 Write-Host "============================================================"
 Read-Host "Press Enter to exit"
-if ($failed -gt 0 -or $closed -eq 0) { exit 1 }
+if ($failed -gt 0 -or $identified -eq 0) { exit 1 }
