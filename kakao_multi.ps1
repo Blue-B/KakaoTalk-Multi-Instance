@@ -1,6 +1,16 @@
 [CmdletBinding()]
 param([switch]$ScanOnly)
 
+function Get-QtLockKey($Pipe) {
+    $sha1 = [Security.Cryptography.SHA1]::Create()
+    try {
+        $hash = $sha1.ComputeHash([Text.Encoding]::UTF8.GetBytes($Pipe))
+        ($Pipe -replace '[^a-z]', '') + [BitConverter]::ToString($hash).Replace('-', '').ToLowerInvariant()
+    } finally {
+        $sha1.Dispose()
+    }
+}
+
 chcp 65001 | Out-Null
 $host.UI.RawUI.WindowTitle = "KakaoTalk Multi-Instance"
 
@@ -35,7 +45,9 @@ $failed = 0
 $base = "\\Sessions\\$sessionId\\BaseNamedObjects\\"
 foreach ($process in $processes) {
     $currentPid = $process.Id
-    Write-Host "[*] Found $($process.ProcessName).exe (PID: $currentPid)"
+    if ($ScanOnly) {
+        Write-Host "[*] Found $($process.ProcessName).exe (PID: $currentPid)"
+    }
     $output = @(& $handleExe -a -p $currentPid -accepteula 2>&1)
     if ($LASTEXITCODE -ne 0) {
         Write-Host "[!] Handle scan failed for PID $currentPid (exit $LASTEXITCODE). Run as administrator."
@@ -50,27 +62,60 @@ foreach ($process in $processes) {
                 $matches[1].Replace('\', '/')
             }
         } | Sort-Object -Unique -CaseSensitive)
+        $sectionPrefix = "^\s*[0-9A-Fa-f]+:\s+Section\s+${base}qipc_sharedmemory_"
+        $semaphorePrefix = "^\s*[0-9A-Fa-f]+:\s+Semaphore\s+${base}qipc_systemsem_"
+        $qtSections = @($output -cmatch $sectionPrefix)
+        $qtSemaphores = @($output -cmatch $semaphorePrefix)
         $pairs = 0
-        $sha1 = [Security.Cryptography.SHA1]::Create()
-        try {
-            $locks = @(foreach ($pipe in $pipes) {
-                $hash = $sha1.ComputeHash([Text.Encoding]::UTF8.GetBytes($pipe))
-                $key = ($pipe -replace '[^a-z]', '') + [BitConverter]::ToString($hash).Replace('-', '').ToLowerInvariant()
-                $sections = @($output -cmatch "^\s*[0-9A-Fa-f]+:\s+Section\s+${base}qipc_sharedmemory_$key\s*$")
-                if ($sections.Count -gt 0 -and ($output -cmatch "^\s*[0-9A-Fa-f]+:\s+Semaphore\s+${base}qipc_systemsem_$key\s*$")) {
-                    $pairs++
-                    $sections
-                }
-            })
-        } finally {
-            $sha1.Dispose()
-        }
-        Write-Host "[*] PID ${currentPid}: $($pipes.Count) compatible pipe names; $pairs matching Qt lock pairs."
+        $locks = @(foreach ($pipe in $pipes) {
+            $key = Get-QtLockKey $pipe
+            $sections = @($qtSections -cmatch "${sectionPrefix}$key\s*$")
+            if ($sections.Count -gt 0 -and ($qtSemaphores -cmatch "${semaphorePrefix}$key\s*$")) {
+                $pairs++
+                $sections
+            }
+        })
         if ($ScanOnly) {
+            Write-Host "[*] PID ${currentPid}: $($pipes.Count) compatible pipe names; $pairs matching Qt lock pairs."
             $pipeHandles = @($output -match '^\s*[0-9A-F]+:\s+File\s+\\Device\\NamedPipe\\').Count
-            $qtSections = @($output -cmatch "^\s*[0-9A-Fa-f]+:\s+Section\s+${base}qipc_sharedmemory_").Count
-            $qtSemaphores = @($output -cmatch "^\s*[0-9A-Fa-f]+:\s+Semaphore\s+${base}qipc_systemsem_").Count
-            Write-Host "[*] PID ${currentPid}: $pipeHandles named-pipe handles; $qtSections Qt sections; $qtSemaphores Qt semaphores."
+            Write-Host "[*] PID ${currentPid}: $pipeHandles named-pipe handles; $($qtSections.Count) Qt sections; $($qtSemaphores.Count) Qt semaphores."
+        }
+
+        # If Handle omitted the name, derive the SingleApplication pipe for
+        # the owner of KakaoTalkUI (which may differ from the elevated user).
+        # The Windows pipe directory is system-wide; corroborate it with both
+        # exact object names in this process, not merely the number of handles.
+        if ($pairs -eq 0 -and $qtSections.Count -eq 1 -and $qtSemaphores.Count -eq 1) {
+            try {
+                $winProcess = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $currentPid" -ErrorAction Stop
+                $owner = Invoke-CimMethod -InputObject $winProcess -MethodName GetOwner -ErrorAction Stop
+                if ($owner.ReturnValue -ne 0 -or -not $owner.User) { throw 'Process owner unavailable' }
+                $sha256 = [Security.Cryptography.SHA256]::Create()
+                try {
+                    $hash = $sha256.ComputeHash([Text.Encoding]::UTF8.GetBytes("SingleApplicationKakaoTalkUI$($owner.User)"))
+                    $expectedPipe = [Convert]::ToBase64String($hash).Replace('/', '_')
+                } finally {
+                    $sha256.Dispose()
+                }
+                $expectedKey = Get-QtLockKey $expectedPipe
+                if ($qtSections[0] -cmatch "${sectionPrefix}$expectedKey\z" -and
+                    $qtSemaphores[0] -cmatch "${semaphorePrefix}$expectedKey\z") {
+                    # List names only; do not open or connect to any pipe.
+                    if ((Get-ChildItem -LiteralPath '\\.\pipe\' -Name -ErrorAction Stop) -ccontains $expectedPipe) {
+                        $locks = $qtSections
+                        $pairs = 1
+                        if ($ScanOnly) {
+                            Write-Host "[+] PID ${currentPid}: KakaoTalk Qt lock matched via the Windows pipe directory."
+                        }
+                    } elseif ($ScanOnly) {
+                        Write-Host "[*] PID ${currentPid}: KakaoTalk Qt pair found, but its pipe is not listed by Windows."
+                    }
+                } elseif ($ScanOnly) {
+                    Write-Host "[*] PID ${currentPid}: Qt object names do not match the expected KakaoTalk lock for the process owner."
+                }
+            } catch {
+                Write-Host "[!] Could not check the process owner or Windows pipe directory for PID $currentPid."
+            }
         }
         if ($pairs -eq 0) {
             Write-Host "[!] No verified Qt lock for PID $currentPid. Skipping."
@@ -88,16 +133,17 @@ foreach ($process in $processes) {
         continue
     }
     $handle = $matches[1]
-    Write-Host "[+] Lock handle: $handle (PID: $currentPid)"
     $identified++
-    if ($ScanOnly) { continue }
+    if ($ScanOnly) {
+        Write-Host "[+] Lock handle: $handle (PID: $currentPid)"
+        continue
+    }
 
     $result = & $handleExe -c $handle -p $currentPid -y 2>&1 | Out-String
     if ($LASTEXITCODE -eq 0 -and $result -match '\bclosed\b') {
-        Write-Host "    [OK] Closed!"
         $closed++
     } else {
-        Write-Host "    [FAIL] Could not close lock handle (exit $LASTEXITCODE)."
+        Write-Host "[!] Could not close lock handle for PID $currentPid (exit $LASTEXITCODE)."
         $failed++
     }
 }
